@@ -23,6 +23,7 @@ class ValidationWarning:
 @dataclass(slots=True)
 class ValidationReport:
     total: int = 0
+    invalid_count: int = 0
     warnings: list[ValidationWarning] = field(default_factory=list)
 
     @property
@@ -31,7 +32,7 @@ class ValidationReport:
 
     @property
     def valid_count(self) -> int:
-        return self.total - len({w.event_id for w in self.warnings})
+        return self.total - self.invalid_count
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any] | None:
@@ -88,9 +89,11 @@ def validate_event_stream(
     jitter_tolerance_seconds: float = JITTER_TOLERANCE_SECONDS,
 ) -> ValidationReport:
     """Validate event/evidence envelopes, duplicate IDs, and per-stream timestamp order."""
-    if not isinstance(jitter_tolerance_seconds, (int, float)) or not math.isfinite(
-        jitter_tolerance_seconds
-    ) or jitter_tolerance_seconds < 0:
+    if (
+        not isinstance(jitter_tolerance_seconds, (int, float))
+        or not math.isfinite(jitter_tolerance_seconds)
+        or jitter_tolerance_seconds < 0
+    ):
         raise ValueError("jitter_tolerance_seconds must be a finite, non-negative number")
 
     report = ValidationReport()
@@ -101,16 +104,21 @@ def validate_event_stream(
         report.total += 1
         event = _as_mapping(item)
         if event is None:
-            report.warnings.append(ValidationWarning("MISSING_FIELD", "Envelope must be a mapping."))
+            report.invalid_count += 1
+            report.warnings.append(
+                ValidationWarning("MISSING_FIELD", "Envelope must be a mapping.")
+            )
             continue
 
+        invalid = False
         is_evidence = "obs_id" in event and "event_id" not in event
         required = _EVIDENCE_FIELDS if is_evidence else _EVENT_FIELDS
-        identifier = event.get("obs_id" if is_evidence else "event_id")
-        identifier = str(identifier) if identifier is not None else None
+        identifier_value = event.get("obs_id" if is_evidence else "event_id")
+        identifier = str(identifier_value) if identifier_value is not None else None
 
         for field_name in required:
             if event.get(field_name) is None:
+                invalid = True
                 report.warnings.append(
                     ValidationWarning(
                         "MISSING_FIELD",
@@ -121,6 +129,7 @@ def validate_event_stream(
 
         if identifier is not None:
             if identifier in seen_ids:
+                invalid = True
                 report.warnings.append(
                     ValidationWarning(
                         "DUPLICATE_EVENT_ID",
@@ -132,39 +141,45 @@ def validate_event_stream(
 
         if is_evidence:
             raw_time = event.get("observed_at")
-            stream = event.get("sensor")
+            sensor = event.get("sensor")
             stream_key = (
-                str(stream.get("instance_id"))
-                if isinstance(stream, Mapping) and stream.get("instance_id")
+                str(sensor.get("instance_id"))
+                if isinstance(sensor, Mapping) and sensor.get("instance_id")
                 else None
             )
         else:
             raw_time, ordering_key = _event_time(event)
             stream_key = _stream_key(event, ordering_key)
 
-        if raw_time is None:
-            continue
-        parsed = _timestamp(raw_time)
-        if parsed is None:
-            report.warnings.append(
-                ValidationWarning("INVALID_TIMESTAMP", "Timestamp is not a valid ISO-8601 value.", identifier)
-            )
-            continue
-        if stream_key is None:
-            continue
-
-        previous = last_by_stream.get(stream_key)
-        if previous is not None:
-            delta = (parsed - previous).total_seconds()
-            if delta < -jitter_tolerance_seconds:
+        if raw_time is not None:
+            parsed = _timestamp(raw_time)
+            if parsed is None:
+                invalid = True
                 report.warnings.append(
                     ValidationWarning(
-                        "CLOCK_SKEW_DETECTED",
-                        f"Timestamp moved backwards by {-delta:.3f}s on stream '{stream_key}'.",
+                        "INVALID_TIMESTAMP",
+                        "Timestamp is not a valid ISO-8601 value.",
                         identifier,
                     )
                 )
-        if previous is None or parsed > previous:
-            last_by_stream[stream_key] = parsed
+            elif stream_key is not None:
+                previous = last_by_stream.get(stream_key)
+                if previous is not None:
+                    delta = (parsed - previous).total_seconds()
+                    if delta < -jitter_tolerance_seconds:
+                        invalid = True
+                        report.warnings.append(
+                            ValidationWarning(
+                                "CLOCK_SKEW_DETECTED",
+                                f"Timestamp moved backwards by {-delta:.3f}s "
+                                f"on stream '{stream_key}'.",
+                                identifier,
+                            )
+                        )
+                if previous is None or parsed > previous:
+                    last_by_stream[stream_key] = parsed
+
+        if invalid:
+            report.invalid_count += 1
 
     return report
