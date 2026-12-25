@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 JITTER_TOLERANCE_SECONDS = 1.0
-_EVENT_FIELDS = ("event_id", "tenant_id", "interp_id", "normalizer", "kind", "operation")
+_EVENT_FIELDS = ("event_id", "tenant_id", "interp_id", "normalizer", "kind", "operation", "time")
 _EVIDENCE_FIELDS = (
     "obs_id",
     "tenant_id",
