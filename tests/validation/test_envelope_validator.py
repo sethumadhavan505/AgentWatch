@@ -80,3 +80,26 @@ def test_invalid_timestamp_is_reported() -> None:
 def test_invalid_jitter_tolerance_is_rejected() -> None:
     with pytest.raises(ValueError):
         validate_event_stream([], jitter_tolerance_seconds=-1)
+
+
+def test_evidence_envelope_schema_is_supported() -> None:
+    report = validate_event_stream(
+        [
+            {
+                "obs_id": "obs-1",
+                "tenant_id": "tenant",
+                "sensor": {"sensor_type": "otel", "sensor_version": "1", "instance_id": "sensor-a"},
+                "source_kind": "span",
+                "received_at": "2026-01-01T00:00:00+00:00",
+                "payload_sha256": "abc",
+                "observed_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]
+    )
+    assert report.valid
+
+
+def test_valid_count_counts_invalid_events_not_individual_warnings() -> None:
+    report = validate_event_stream([{"event_id": "e1"}])
+    assert report.total == 1
+    assert report.valid_count == 0
