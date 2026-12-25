@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -35,151 +35,79 @@ class ValidationReport:
         return self.total - self.invalid_count
 
 
-def _as_mapping(value: Any) -> Mapping[str, Any] | None:
-    if isinstance(value, Mapping):
-        return value
-    if is_dataclass(value) and hasattr(value, "to_dict"):
-        converted = value.to_dict()
-        return converted if isinstance(converted, Mapping) else None
-    return None
-
-
 def _timestamp(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    else:
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    return (parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed).astimezone(UTC)
 
 
-def _event_time(event: Mapping[str, Any]) -> tuple[Any, str | None]:
-    temporal = event.get("time")
-    if isinstance(temporal, Mapping):
-        return temporal.get("start"), temporal.get("ordering_key")
-    return event.get("observed_at", event.get("timestamp")), None
-
-
-def _stream_key(event: Mapping[str, Any], ordering_key: str | None) -> str | None:
-    if ordering_key:
-        return ordering_key
-    for key in ("thread_id", "stream_id", "trace_id"):
-        value = event.get(key)
-        if value:
-            return str(value)
+def _stream_key(event: Mapping[str, Any], ordering_key: Any = None) -> str | None:
+    key = ordering_key or event.get("thread_id") or event.get("stream_id") or event.get("trace_id")
     attrs = event.get("attributes")
-    if isinstance(attrs, Mapping):
-        for key in ("thread_id", "stream_id", "trace_id"):
-            if attrs.get(key):
-                return str(attrs[key])
-    run_key = event.get("run_key")
-    if isinstance(run_key, (list, tuple)) and run_key:
-        return ":".join(str(part) for part in run_key)
-    return None
+    if not key and isinstance(attrs, Mapping):
+        key = attrs.get("thread_id") or attrs.get("stream_id")
+    run = event.get("run_key")
+    return str(key) if key else ":".join(map(str, run)) if isinstance(run, (list, tuple)) and run else None
 
 
 def validate_event_stream(
-    events: Iterable[Any],
+    events: Iterable[dict[str, Any]],
     jitter_tolerance_seconds: float = JITTER_TOLERANCE_SECONDS,
 ) -> ValidationReport:
     """Validate event/evidence envelopes, duplicate IDs, and per-stream timestamp order."""
-    if (
-        not isinstance(jitter_tolerance_seconds, (int, float))
-        or not math.isfinite(jitter_tolerance_seconds)
-        or jitter_tolerance_seconds < 0
-    ):
+    if not isinstance(jitter_tolerance_seconds, (int, float)) or not math.isfinite(jitter_tolerance_seconds) or jitter_tolerance_seconds < 0:
         raise ValueError("jitter_tolerance_seconds must be a finite, non-negative number")
 
-    report = ValidationReport()
-    seen_ids: set[str] = set()
-    last_by_stream: dict[str, datetime] = {}
-
-    for item in events:
+    report, seen, last = ValidationReport(), set(), {}
+    for event in events:
         report.total += 1
-        event = _as_mapping(item)
-        if event is None:
+        if not isinstance(event, Mapping):
             report.invalid_count += 1
-            report.warnings.append(
-                ValidationWarning("MISSING_FIELD", "Envelope must be a mapping.")
-            )
+            report.warnings.append(ValidationWarning("MISSING_FIELD", "Envelope must be a mapping."))
             continue
 
+        evidence = "obs_id" in event and "event_id" not in event
+        required = _EVIDENCE_FIELDS if evidence else _EVENT_FIELDS
+        identifier = event.get("obs_id" if evidence else "event_id")
+        identifier = str(identifier) if identifier is not None else None
         invalid = False
-        is_evidence = "obs_id" in event and "event_id" not in event
-        required = _EVIDENCE_FIELDS if is_evidence else _EVENT_FIELDS
-        identifier_value = event.get("obs_id" if is_evidence else "event_id")
-        identifier = str(identifier_value) if identifier_value is not None else None
 
-        for field_name in required:
-            if event.get(field_name) is None:
+        for name in required:
+            if event.get(name) is None:
                 invalid = True
-                report.warnings.append(
-                    ValidationWarning(
-                        "MISSING_FIELD",
-                        f"Missing required field '{field_name}'.",
-                        identifier,
-                    )
-                )
+                report.warnings.append(ValidationWarning("MISSING_FIELD", f"Missing required field '{name}'.", identifier))
 
         if identifier is not None:
-            if identifier in seen_ids:
+            if identifier in seen:
                 invalid = True
-                report.warnings.append(
-                    ValidationWarning(
-                        "DUPLICATE_EVENT_ID",
-                        f"Duplicate identifier '{identifier}'.",
-                        identifier,
-                    )
-                )
-            seen_ids.add(identifier)
+                report.warnings.append(ValidationWarning("DUPLICATE_EVENT_ID", f"Duplicate identifier '{identifier}'.", identifier))
+            seen.add(identifier)
 
-        if is_evidence:
+        if evidence:
             raw_time = event.get("observed_at")
             sensor = event.get("sensor")
-            stream_key = (
-                str(sensor.get("instance_id"))
-                if isinstance(sensor, Mapping) and sensor.get("instance_id")
-                else None
-            )
+            stream = sensor.get("instance_id") if isinstance(sensor, Mapping) else None
         else:
-            raw_time, ordering_key = _event_time(event)
-            stream_key = _stream_key(event, ordering_key)
+            temporal = event.get("time")
+            raw_time = temporal.get("start") if isinstance(temporal, Mapping) else event.get("timestamp")
+            order = temporal.get("ordering_key") if isinstance(temporal, Mapping) else None
+            stream = _stream_key(event, order)
 
         if raw_time is not None:
-            parsed = _timestamp(raw_time)
-            if parsed is None:
+            stamp = _timestamp(raw_time)
+            if stamp is None:
                 invalid = True
-                report.warnings.append(
-                    ValidationWarning(
-                        "INVALID_TIMESTAMP",
-                        "Timestamp is not a valid ISO-8601 value.",
-                        identifier,
-                    )
-                )
-            elif stream_key is not None:
-                previous = last_by_stream.get(stream_key)
-                if previous is not None:
-                    delta = (parsed - previous).total_seconds()
-                    if delta < -jitter_tolerance_seconds:
-                        invalid = True
-                        report.warnings.append(
-                            ValidationWarning(
-                                "CLOCK_SKEW_DETECTED",
-                                f"Timestamp moved backwards by {-delta:.3f}s "
-                                f"on stream '{stream_key}'.",
-                                identifier,
-                            )
-                        )
-                if previous is None or parsed > previous:
-                    last_by_stream[stream_key] = parsed
+                report.warnings.append(ValidationWarning("INVALID_TIMESTAMP", "Timestamp is not valid ISO-8601.", identifier))
+            elif stream:
+                previous = last.get(str(stream))
+                delta = (stamp - previous).total_seconds() if previous else 0
+                if previous and delta < -jitter_tolerance_seconds:
+                    invalid = True
+                    report.warnings.append(ValidationWarning("CLOCK_SKEW_DETECTED", f"Timestamp moved backwards by {-delta:.3f}s on stream '{stream}'.", identifier))
+                if previous is None or stamp > previous:
+                    last[str(stream)] = stamp
 
-        if invalid:
-            report.invalid_count += 1
-
+        report.invalid_count += int(invalid)
     return report
